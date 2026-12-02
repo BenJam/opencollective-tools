@@ -170,6 +170,15 @@ const parseAmountInCents = (s) => {
   return /^\d+(\.\d+)?$/.test(cleaned) ? Math.round(parseFloat(cleaned) * 100) : null;
 };
 
+const parseWholeDollarsInCents = (value) => {
+  const match = /^\$?(\d+|\d{1,3}(?:,\d{3})+)(?:\.0+)?$/.exec(String(value).trim());
+  if (!match) {
+    return null;
+  }
+  const cents = Number(match[1].replace(/,/g, '')) * 100;
+  return Number.isSafeInteger(cents) ? cents : null;
+};
+
 const normalizeUsername = (s) =>
   String(s ?? '')
     .trim()
@@ -181,14 +190,14 @@ const normalizeUsername = (s) =>
 const formatCents = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2 })}`;
 
 /** Returns the CSV rows (username, cents, line) and the rows that could not be read */
-const parseCsv = (input) => {
+const parseCsv = (input, parseAmount = parseAmountInCents) => {
   const records = csvParseSync.parse(input, { columns: true, bom: true, skip_empty_lines: true, trim: true });
   const rows = [];
   const malformed = [];
   records.forEach((record, i) => {
     const line = i + 2; // header is line 1
     const username = normalizeUsername(record['Maintainer username']);
-    const cents = parseAmountInCents(record['Sponsorship amount in USD']);
+    const cents = parseAmount(record['Sponsorship amount in USD']);
     if (!username || cents === null) {
       malformed.push({ line, reason: !username ? 'missing username' : 'invalid amount' });
     } else {
@@ -468,14 +477,28 @@ async function main(argv = process.argv) {
     throw new Error('--paid-since must be a valid date, e.g. 2026-11-01');
   }
 
-  const { rows, malformed } = parseCsv(fs.readFileSync(csvPath, 'utf8'));
+  const { rows, malformed } = parseCsv(
+    fs.readFileSync(csvPath, 'utf8'),
+    options.manifest ? parseWholeDollarsInCents : parseAmountInCents,
+  );
   console.log(`Read ${rows.length} rows from the CSV`);
   if (options.manifest) {
     if (malformed.length) {
-      throw new Error('Cannot reconcile a malformed CSV with the Funds manifest');
+      throw new Error(
+        `Invalid manifest upload on CSV line ${malformed[0].line}: ${malformed[0].reason} (whole-dollar amounts required)`,
+      );
     }
     const manifest = JSON.parse(fs.readFileSync(options.manifest, 'utf8'));
-    process.exitCode = await checkManifest({ manifest, rows, account, output, fetchAll, getGithubUsername, csvField });
+    process.exitCode = await checkManifest({
+      manifest,
+      rows,
+      account,
+      output,
+      fetchAll,
+      request: rateLimitedRequest,
+      getGithubUsername,
+      csvField,
+    });
     return;
   }
   console.log(`Fetching ready to pay expenses of ${account} (including children) from ${process.env.API_URL}...`);
