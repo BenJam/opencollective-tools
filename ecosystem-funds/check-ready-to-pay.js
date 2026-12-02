@@ -10,6 +10,7 @@ const { request, gql } = require('graphql-request');
 const { pRateLimit } = require('p-ratelimit');
 
 const { get2FAHeadersFromPrompt } = require('../1kproject/lib');
+const { checkManifest } = require('./reconcile-manifest');
 
 const endpoint = process.env.PERSONAL_TOKEN
   ? `${process.env.API_URL}/graphql?personalToken=${process.env.PERSONAL_TOKEN}`
@@ -56,7 +57,10 @@ const fetchAll = async (query, variables, getPage) => {
   for (let offset = 0; ; offset += 100) {
     const page = getPage(await rateLimitedRequest(query, { ...variables, offset }));
     nodes.push(...page.nodes);
-    if (nodes.length >= page.totalCount || page.nodes.length === 0) {
+    if (page.nodes.length === 0 && nodes.length < page.totalCount) {
+      throw new Error(`Incomplete OC response: received ${nodes.length} of ${page.totalCount} records`);
+    }
+    if (nodes.length >= page.totalCount) {
       return nodes;
     }
   }
@@ -148,7 +152,7 @@ const GITHUB_SPONSORS_FEE_RATE = 0.03;
 const getFeeInCents = (cents) => Math.round(cents * GITHUB_SPONSORS_FEE_RATE);
 
 // Payout methods hold either github.com/<user> or github.com/sponsors/<user>
-const GITHUB_URL_REGEX = /github\.com\/(?:sponsors\/)?([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/i;
+const GITHUB_URL_REGEX = /github\.com\/(?:sponsors\/)?([A-Za-z0-9][A-Za-z0-9-]*)/i;
 
 /** GitHub username from a link in the payout method (name first, then the raw data), lowercased */
 const getGithubUsername = (payoutMethod) => {
@@ -433,6 +437,7 @@ const getProgram = (argv) => {
     .description(
       'Check the ready to pay expenses of an account against a GitHub Sponsors payments CSV, then offer to mark the matched ones as paid',
     )
+    .option('--manifest <file>', 'Reconcile the Funds JSON export by expense ID (read only)')
     .option('--yubikey', 'To use a Yubikey for 2FA instead of TOPT.')
     .option('--limit <n>', 'Only offer to mark the first n matched expenses as paid', (v) => parseInt(v, 10))
     .argument('<csv>', "CSV with the columns 'Maintainer username' and 'Sponsorship amount in USD'")
@@ -465,6 +470,14 @@ async function main(argv = process.argv) {
 
   const { rows, malformed } = parseCsv(fs.readFileSync(csvPath, 'utf8'));
   console.log(`Read ${rows.length} rows from the CSV`);
+  if (options.manifest) {
+    if (malformed.length) {
+      throw new Error('Cannot reconcile a malformed CSV with the Funds manifest');
+    }
+    const manifest = JSON.parse(fs.readFileSync(options.manifest, 'utf8'));
+    process.exitCode = await checkManifest({ manifest, rows, account, output, fetchAll, getGithubUsername, csvField });
+    return;
+  }
   console.log(`Fetching ready to pay expenses of ${account} (including children) from ${process.env.API_URL}...`);
 
   const nodes = await fetchAll(readyToPayExpensesQuery, { slug: account }, (data) => data.expenses);
