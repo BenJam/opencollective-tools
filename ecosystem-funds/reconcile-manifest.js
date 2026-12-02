@@ -3,7 +3,25 @@ const fs = require('node:fs');
 
 const { gql } = require('graphql-request');
 
-const reconcileManifest = (manifest, rows, expenses) => {
+const expenseResult = (expense, row, expectedAccount, expectedCents, readyIds) => {
+  if (!expense) {
+    return 'missing_on_open_collective';
+  }
+  if (
+    expense.account !== expectedAccount ||
+    expense.username !== row.username ||
+    expense.currency !== 'USD' ||
+    expense.cents !== expectedCents
+  ) {
+    return 'expense_mismatch';
+  }
+  if (expense.status === 'APPROVED') {
+    return readyIds.has(expense.legacyId) ? 'approved' : 'approved_not_ready_to_pay';
+  }
+  return expense.status === 'PAID' ? 'already_paid' : 'unexpected_status';
+};
+
+const reconcileManifest = (manifest, rows, expenses, readyIds = new Set()) => {
   assert.ok(Array.isArray(manifest.rows) && manifest.rows.length === rows.length, 'Manifest and CSV row counts differ');
   const byId = new Map(expenses.map((expense) => [expense.legacyId, expense]));
   const used = new Set();
@@ -32,20 +50,8 @@ const reconcileManifest = (manifest, rows, expenses) => {
         used.add(id);
         total += amount;
         const expense = byId.get(id);
-        let status;
-        if (!expense) {
-          status = 'missing_on_open_collective';
-        } else if (
-          expense.account !== account ||
-          expense.username !== row.username ||
-          expense.currency !== 'USD' ||
-          expense.cents !== amount
-        ) {
-          status = 'expense_mismatch';
-        } else {
-          status = { PAID: 'already_paid', APPROVED: 'approved' }[expense.status] || 'unexpected_status';
-        }
-        return { id, status, expense, expectedCents: amount, row };
+        const status = expenseResult(expense, row, account, amount, readyIds);
+        return { id, status, expense, expectedAccount: account, expectedCents: amount, row };
       });
       assert.equal(total, cents, `Expense amounts differ from the manifest total on CSV line ${row.line}`);
       return checked;
@@ -58,6 +64,33 @@ const reconcileManifest = (manifest, rows, expenses) => {
   }
   return checkedRows;
 };
+
+const expenseFields = gql`
+  fragment ManifestExpense on Expense {
+    legacyId
+    status
+    tags
+    amountV2 {
+      valueInCents
+      currency
+    }
+    account {
+      slug
+      ... on AccountWithParent {
+        parent {
+          slug
+        }
+      }
+    }
+    payee {
+      name
+    }
+    payoutMethod {
+      name
+      data
+    }
+  }
+`;
 
 const runExpenses = gql`
   query RunExpenses($slug: String!, $start: DateTime!, $end: DateTime!, $offset: Int!) {
@@ -72,48 +105,83 @@ const runExpenses = gql`
     ) {
       totalCount
       nodes {
+        ...ManifestExpense
+      }
+    }
+  }
+  ${expenseFields}
+`;
+
+const receiptById = gql`
+  query ManifestReceipt($id: Int!) {
+    expense(expense: { legacyId: $id }) {
+      ...ManifestExpense
+    }
+  }
+  ${expenseFields}
+`;
+
+const readyReceipts = gql`
+  query ReadyReceipts($slug: String!, $offset: Int!) {
+    expenses(
+      account: { slug: $slug }
+      includeChildrenExpenses: true
+      status: READY_TO_PAY
+      limit: 100
+      offset: $offset
+      orderBy: { field: CREATED_AT, direction: ASC }
+    ) {
+      totalCount
+      nodes {
         legacyId
-        status
-        tags
-        amountV2 {
-          valueInCents
-          currency
-        }
-        account {
-          slug
-        }
-        payee {
-          name
-        }
-        payoutMethod {
-          name
-          data
-        }
       }
     }
   }
 `;
 
-const checkManifest = async ({ manifest, rows, account, output, fetchAll, getGithubUsername, csvField }) => {
+const checkManifest = async ({ manifest, rows, account, output, fetchAll, request, getGithubUsername, csvField }) => {
   const { started_at: start, published_at: end } = manifest;
   assert.ok(Date.parse(start) <= Date.parse(end), 'Missing or invalid payout run timestamps');
-  const nodes = await fetchAll(runExpenses, { slug: account, start, end }, (data) => data.expenses);
-  const expenses = nodes.map((node) => ({
-    legacyId: node.legacyId,
-    status: node.status,
-    username: getGithubUsername(node.payoutMethod) || getGithubUsername({ name: node.payee?.name }),
-    account: node.account.slug,
-    cents: node.amountV2.valueInCents,
-    currency: node.amountV2.currency,
-    githubSponsor:
-      node.tags.includes('github-sponsors') || /^https?:\/\/github\.com\/sponsors\//i.test(node.payee?.name),
-  }));
+  const normalize = (node) => {
+    const payoutUsername = getGithubUsername(node.payoutMethod);
+    return {
+      legacyId: node.legacyId,
+      status: node.status,
+      username: payoutUsername || getGithubUsername({ name: node.payee?.name }),
+      account: node.account.slug,
+      cents: node.amountV2.valueInCents,
+      currency: node.amountV2.currency,
+      githubSponsor:
+        Boolean(payoutUsername) ||
+        node.tags.includes('github-sponsors') ||
+        /^https?:\/\/github\.com\/sponsors\//i.test(node.payee?.name),
+    };
+  };
+  const windowNodes = await fetchAll(runExpenses, { slug: account, start, end }, (data) => data.expenses);
+  const readyNodes = await fetchAll(readyReceipts, { slug: account }, (data) => data.expenses);
+  const readyIds = new Set(readyNodes.map((node) => node.legacyId));
+  assert.equal(readyIds.size, readyNodes.length, 'Repeated expense in paginated ready-to-pay results');
+  const expenses = windowNodes.map(normalize);
   assert.equal(
     new Set(expenses.map((e) => e.legacyId)).size,
     expenses.length,
     'Repeated expense in paginated OC results',
   );
-  const checked = reconcileManifest(manifest, rows, expenses);
+  const checked = reconcileManifest(manifest, rows, expenses, readyIds);
+  for (const result of checked) {
+    if (result.status !== 'missing_on_open_collective') {
+      continue;
+    }
+    const { expense } = await request(receiptById, { id: result.id });
+    if (expense) {
+      assert.equal(expense.legacyId, result.id, 'OC returned a different expense ID');
+      result.expense = normalize(expense);
+      result.status =
+        expense.account.slug === account || expense.account.parent?.slug === account
+          ? expenseResult(result.expense, result.row, result.expectedAccount, result.expectedCents, readyIds)
+          : 'outside_account';
+    }
+  }
   const records = [
     [
       'csv_line',

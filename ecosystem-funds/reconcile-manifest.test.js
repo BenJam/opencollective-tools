@@ -14,6 +14,7 @@ const expenses = [
   currency: 'USD',
   githubSponsor: true,
 }));
+const readyIds = new Set([51]);
 const rows = [{ line: 2, username: 'qix-', cents: 162800 }];
 const manifest = {
   rows: [
@@ -28,7 +29,7 @@ const manifest = {
 
 test('one CSV row covers expenses across funds and payment states', () => {
   assert.deepEqual(
-    reconcileManifest(manifest, rows, expenses).map((r) => r.status),
+    reconcileManifest(manifest, rows, expenses, readyIds).map((r) => r.status),
     ['approved', 'already_paid'],
   );
 });
@@ -36,7 +37,7 @@ test('one CSV row covers expenses across funds and payment states', () => {
 test('reports a missing expense and an unexpected sponsor expense even when their amounts match', () => {
   const actual = [expenses[0], { ...expenses[1], legacyId: 53 }];
   assert.deepEqual(
-    reconcileManifest(manifest, rows, actual).map((r) => r.status),
+    reconcileManifest(manifest, rows, actual, readyIds).map((r) => r.status),
     ['approved', 'missing_on_open_collective', 'missing_from_manifest'],
   );
 });
